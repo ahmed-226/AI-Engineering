@@ -76,7 +76,7 @@ Because you built RAG by hand, you already know that it consists of: load ➔ sp
 | **Integrations** | 100s of loaders, vector stores, and model providers behind one interface |
 | **Standard interfaces** | Swap Chroma for Qdrant, or one Gemini model for another, with a one-line change |
 | **Composability** | Pipelines built from small "Runnables" with streaming, batching, async for free |
-| **Ecosystem** | LangSmith tracing, LangGraph agents (Phase 6) |
+| **Ecosystem** | LangSmith tracing (§15.2), LangGraph agents (Phase 6) |
 
 Read the table as four different kinds of value. *Integrations* save the most time: there is no reason to hand-write a PDF parser or a Chroma client when maintained versions exist. *Standard interfaces* save the most future work: the chain you write in §11 does not mention Chroma or Gemini, so changing either is a configuration edit. *Composability* changes how you structure code — instead of nested function calls you get a flat, readable pipeline that inherits streaming and batching. *Ecosystem* is the long-term payoff: tracing and agents are built on the same `Runnable` abstraction, so the skills transfer directly to Phase 6.
 
@@ -122,13 +122,14 @@ LangChain is split into several packages. Install only what you need.
 
 ```bash
 pip install langchain langchain-core langchain-community langchain-text-splitters \
-            langchain-chroma langchain-google-genai google-genai \
+            langchain-chroma langchain-google-genai google-genai langsmith \
             pypdf beautifulsoup4 python-dotenv
 ```
 
 | Package | Contains |
 |---|---|
 | `langchain-core` | Base abstractions: Runnables, prompts, messages, `Document`, `Embeddings` |
+| `langsmith` | Tracing client and SDK for runs, feedback, datasets (§15.2) |
 | `langchain-community` | Many third-party loaders/integrations |
 | `langchain-text-splitters` | All text splitters |
 | `langchain-chroma` | Chroma vector store integration |
@@ -837,8 +838,6 @@ Compare to Phase 4's `answer_question()`: same logic, but now it's streamable, a
 ---
 
 ## 12. Returning Sources and Structured Output
-<span style="color: red">Stoped here</span>
-
 
 An answer without sources is a claim you cannot check. Phase 4 already attached chunk IDs to retrieved text; this section is about carrying that information through the LangChain composition and shaping the final output for an API consumer. Nothing about retrieval or generation changes — only what you keep and what you return.
 
@@ -1078,17 +1077,134 @@ The final prompt deserves special attention because it is the last thing you con
 
 ### 15.2 LangSmith tracing
 
-LangSmith records a full trace of each run (inputs, outputs, latency, token usage, errors). Enable by setting environment variables (see current docs for the exact names):
+LangSmith is the observability half of the "Ecosystem" row in §2. It records a **trace** for every run: a tree of **spans**, one per step, each carrying its input, output, latency, token usage, and any error. It belongs in this phase rather than Phase 6 for the same reason streaming and batching belonged in §14 — every stage is already a `Runnable`, so LangChain emits spans for the composed chain without you writing a single logging call. The layer you built in §11 is what makes tracing free.
+
+**Setup.** Create an account at <https://smith.langchain.com>, generate an API key, and add these to `.env` next to your Gemini keys:
 
 ```
+GEMINI_API_KEY=AIza...
 LANGSMITH_TRACING=true
-LANGSMITH_API_KEY=...
+LANGSMITH_API_KEY=lsv2_pt_...
 LANGSMITH_PROJECT=rag-langchain
 ```
 
-Tracing is independent of the model provider: LangChain instruments the `ChatGoogleGenerativeAI` call the same way it would any other chat model, so traces show the exact messages sent to Gemini.
+`langsmith` normally arrives as a dependency of `langchain-core`; run `pip install -U langsmith` if `import langsmith` fails. Three details account for most "no traces appeared" reports:
 
-Use traces to answer: *Which step is slow? What exact prompt did the model see? Which chunks were retrieved for this bad answer?* In production this is how you debug user-reported failures.
+- **Region.** Non-US accounts need `LANGSMITH_ENDPOINT` (for example `https://eu.api.smith.langchain.com` for EU or `https://apac.api.smith.langchain.com` for APAC). Without it the key is sent to the wrong API and authentication fails.
+- **Project vs. agent address.** `LANGSMITH_PROJECT` is the classic destination and fits a plain LCEL chain like ours. Newer workspaces organised around registered agents use `LANGSMITH_AGENT_ID` and `LANGSMITH_AGENT_ENVIRONMENT` instead; if your account gives you those, follow that scheme rather than setting both and wondering which one won.
+- **Timing.** `src/config.py` calls `load_dotenv()` at import time. If traces still do not appear, export the variables in the shell before starting Python — some versions read them when the tracing client is first created.
+
+Set `LANGSMITH_TRACING=false` to switch tracing off without changing code. That is useful for fast, quiet evaluation runs in §16.
+
+**Your first trace needs no new code.** Run the chain from §11 exactly as it is:
+
+```python
+from src.chain import build_rag_chain
+
+chain = build_rag_chain()
+print(chain.invoke("What is the refund policy?"))
+```
+
+Open the `rag-langchain` project in LangSmith and you will see one root run with a nested tree. Span names vary slightly between LangChain versions, but the shape mirrors the chain:
+
+| Stage in §11 | Span to look for | What it tells you |
+|---|---|---|
+| `{"context": ..., "question": ...}` | `RunnableParallel` / `RunnableSequence` | did both branches receive the bare question? |
+| `retriever` | retriever / `Chroma` span | the search string, `k`, and the chunks returned |
+| `format_docs` | `RunnableLambda` | the exact `<context>` string that was built |
+| `ChatPromptTemplate` | `ChatPromptTemplate` | the formatted messages, including the system instruction |
+| `ChatGoogleGenerativeAI` | `ChatGoogleGenerativeAI` | exact messages sent to Gemini, latency, token counts, finish reason, safety ratings |
+| `StrOutputParser` | `StrOutputParser` | the final string returned to the caller |
+
+Tracing is independent of the model provider: LangChain instruments `ChatGoogleGenerativeAI` the same way it would any other chat model, so the model span shows the exact request that went to Gemini. Open that span first for a slow or expensive answer; open the retriever span first for a wrong answer. Those are the same two checks §15.1 told you to print locally — a trace just preserves them for a run you did not watch.
+
+**Label runs with tags and metadata.** Once several people or experiments share a project, you need a way to filter. `RunnableConfig` attaches tags and metadata to the root run *and all its children*, so one label covers the whole tree:
+
+```python
+from src import config
+from src.chain import build_rag_chain
+
+chain = build_rag_chain().with_config(
+    run_name="rag-answer",
+    tags=["phase5", config.LLM_MODEL],
+    metadata={
+        "model": config.LLM_MODEL,
+        "embedding_model": config.EMBEDDING_MODEL,
+        "top_k": config.TOP_K,
+        "chunk_size": config.CHUNK_SIZE,
+    },
+)
+
+answer = chain.invoke(
+    "What is the refund policy?",
+    config={"tags": ["cli"], "metadata": {"session_id": "demo-01"}},
+)
+```
+
+`with_config(...)` fixes the labels on the chain object; the `config=` argument adds per-request labels such as a session ID. Keep values primitive and avoid raw personal data — put an opaque `user_id`, not an email, in metadata. Recording the model and chunk settings this way is what makes Exercise 6 measurable: filter on the `model` tag, then compare latency and token counts across the two runs instead of guessing which model felt faster.
+
+Note the asymmetry: `run_name` renames only the runnable you invoke (nested components keep names like `ChatGoogleGenerativeAI`), while tags and metadata are inherited by every child span.
+
+**Trace selectively.** Tracing costs a network call and stores full prompts, so you may not want every experimental invocation recorded. `tracing_context` overrides the environment variable for a block of code:
+
+```python
+import langsmith as ls
+
+from src.evaluate import evaluate_retrieval
+
+# A noisy evaluation loop: no traces, no upload
+with ls.tracing_context(enabled=False):
+    print(evaluate_retrieval())
+
+# One-off deep debugging: force tracing on, with extra labels
+with ls.tracing_context(enabled=True, tags=["debug"], metadata={"case": "bad-answer"}):
+    print(chain.invoke("What is the refund policy?"))
+```
+
+`enabled=False` is also the right wrapper for unit tests that call the chain — otherwise every test run pollutes the project. The inverse is useful when you are debugging locally but have not enabled tracing globally.
+
+**Keep the trace ID for support and feedback.** A user-reported bad answer usually arrives with no reproduction steps. If you log a trace ID next to the answer, the report arrives with the full trace attached. Generate the ID yourself so you know it before the call:
+
+```python
+from langsmith import Client, uuid7
+
+q = "What is the refund policy?"
+client = Client()
+run_id = uuid7()                       # UUID v7 preserves time ordering
+answer = chain.invoke(q, config={"run_id": run_id})
+print(answer)
+print(f"trace: {run_id}")              # log this, or return it to the UI
+
+# Later, when the user clicks thumbs up / thumbs down:
+thumbs_up = True                       # value from your UI
+client.create_feedback(
+    trace_id=run_id,                   # a root run's id is also its trace id
+    key="helpful",
+    score=1 if thumbs_up else 0,
+    comment="CLI feedback",
+)
+```
+
+`create_feedback()` also accepts `run_id=` if you want to critique a specific child span — score the retriever separately from the generator, for example. That is how real failures become a dataset: the trace holds the question, the retrieved chunks, and the prompt; the feedback says which part was wrong. §16 gives you a repeatable local metric; feedback on traced runs supplies the examples that metric was missing. (If your workspace uses agent addressing, the current SDK docs also ask for a resolved `session_id`.)
+
+**Don't lose traces when a short script exits.** Tracing runs in a background thread. A CLI that prints one answer and exits can finish before the upload does. Flush explicitly in scripts such as `scripts/chat.py`:
+
+```python
+from langchain_core.tracers.langchain import wait_for_all_tracers
+
+try:
+    print(chain.invoke("What is the refund policy?"))
+finally:
+    wait_for_all_tracers()
+```
+
+In a long-lived FastAPI service (Phase 6) this is less of a problem, but it is a common cause of "it worked in the notebook, nothing showed up in LangSmith" for phase-5 scripts.
+
+**Privacy and cost.** A trace contains the full prompt — which includes every retrieved chunk — and the full response. Treat it as sensitive: do not trace traffic containing secrets or personal text without a policy, and prefer IDs over raw values in tags and metadata. Check your plan's retention and usage limits before switching tracing on for a large batch. For this phase, leave it on while debugging and turn it off for bulk re-indexing and golden-set sweeps.
+
+Use traces to answer: *Which step is slow? What exact prompt did the model see? Which chunks were retrieved for this bad answer?*
+
+**Try it (10 minutes):** (1) enable tracing and run `chain.invoke()` once; (2) find the `ChatGoogleGenerativeAI` span and read its tokens and latency; (3) re-run with the `run_name`, `tags`, and `metadata` from the snippet above and filter the project by the `model` tag; (4) attach `create_feedback(..., key="helpful", score=1)` to that run. You should then be able to answer "which chunks did Gemini see for this bad answer?" without opening a debugger.
 
 Local prints and traces answer different questions. A print tells you what one run did, at the point you chose to print it. A trace tells you the full history of a run — timing, token counts, exact inputs and outputs at every step — including runs you did not anticipate and cannot reproduce locally. That is why tracing is the production tool: a user-reported bad answer arrives with no print statements attached, but it does arrive with a trace ID.
 
@@ -1221,6 +1337,8 @@ Treat the mini-project as an integration test for everything in this phase. It d
 - [ ] I can explain why a custom `Embeddings` adapter keeps my vectors compatible with Phase 4.
 - [ ] I implemented history-aware retrieval via query rewriting.
 - [ ] I can debug a bad answer by inspecting retrieved docs and the final prompt.
+- [ ] I can read a LangSmith trace of my chain and name the span that explains a bad or slow answer.
+- [ ] I can tag a run and attach feedback to it, and explain when tracing should be turned off.
 - [ ] I re-ran my golden-set evaluation and compared results with Phase 4.
 - [ ] I can explain when *not* to use LangChain.
 
