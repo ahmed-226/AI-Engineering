@@ -338,7 +338,8 @@ def run(question: str) -> RAGState:
 if __name__ == "__main__":
     out = run("How can I get my money back?")
     print(out["answer"], "| rewrites:", out["rewrites"], "| final query:", out["query"])
-```The `RAGState` fields are worth reading as a group because they encode the whole control flow. `question` is immutable — the user's original words are always available for grading and answering. `query` is mutable because that is the thing the rewrite step changes. `rewrites` is the loop counter, and `relevant` is the single boolean that decides which branch runs. Keeping these separate matters: if you overwrote `question` with the rewritten query, the grader would end up judging the rewritten question instead of what the user actually asked.
+```
+The `RAGState` fields are worth reading as a group because they encode the whole control flow. `question` is immutable — the user's original words are always available for grading and answering. `query` is mutable because that is the thing the rewrite step changes. `rewrites` is the loop counter, and `relevant` is the single boolean that decides which branch runs. Keeping these separate matters: if you overwrote `question` with the rewritten query, the grader would end up judging the rewritten question instead of what the user actually asked.
 
 `method="json_schema"` asks Gemini to constrain its output to the `Grade` schema instead of producing free text that you parse afterwards. That matters for a grader more than almost anywhere else: its output is a branch condition, so a malformed response would crash the routing logic. The `reason` field is not used for control flow, but keeping it makes bad judgements debuggable — you can read *why* the model called a chunk irrelevant. Note that `get_llm()` deliberately leaves `temperature` and `max_tokens` at their API defaults, which is the right choice for Gemini 3+ thinking models.
 
@@ -355,6 +356,25 @@ You can also render the graph structure:
 
 ```python
 print(build_graph().get_graph().draw_mermaid())   # paste into a Mermaid viewer
+```
+
+```mermaid
+graph TD;
+        __start__([<p>__start__</p>]):::first
+        retrieve(retrieve)
+        grade(grade)
+        rewrite(rewrite)
+        generate(generate)
+        fallback(fallback)
+        __end__([<p>__end__</p>]):::last
+        __start__ --> retrieve;
+        grade -.-> fallback;
+        grade -.-> generate;
+        grade -.-> rewrite;
+        retrieve --> grade;
+        rewrite --> retrieve;
+        fallback --> __end__;
+        generate --> __end__;
 ```
 
 ### 5.2 Trade-offs to understand
@@ -447,6 +467,17 @@ result = agent_graph.invoke(
 )
 print(result["messages"][-1].text)
 ```
+```mermaid
+graph TD;
+        __start__([<p>__start__</p>]):::first
+        agent(agent)
+        tools(tools<hr/><small><em>__tools = search_docs, calculate</em></small>)
+        __end__([<p>__end__</p>]):::last
+        __start__ --> agent;
+        agent -.-> __end__;
+        agent -.-> tools;
+        tools --> agent;
+```
 
 Walk through what happens: the model calls `search_docs` for the price ➔ gets chunks ➔ calls `calculate` ➔ produces the final answer. **Read the full message list** (`result["messages"]`) at least once to see the tool-call/tool-result protocol.
 
@@ -462,65 +493,394 @@ Once you can draw this graph from memory, the prebuilt helper is a genuine conve
 
 ## 7. Memory and Persistence (Checkpointers)
 
-Without a checkpointer, each `.invoke()` starts fresh. Add one and pass a `thread_id` to get per-conversation memory:
+Without a checkpointer, each `.invoke()` starts fresh. Add one, pass a `thread_id`, and state survives between calls. To be precise about *what* survives: LangGraph saves a snapshot of the whole state at every **super-step** (roughly, after each tick of the graph). Each snapshot is a **checkpoint**, and checkpoints are grouped into **threads** keyed by `thread_id`. A later call with the same thread loads the latest checkpoint, merges your new input through the state's reducers, and runs from there. That one mechanism gives you conversational memory, human-in-the-loop, time travel, and recovery after a crash.
 
-Checkpointers change the *lifetime* of state. Without one, state exists only inside a single `.invoke()` call and disappears when it returns; with one, LangGraph writes the state after every node so a later call with the same `thread_id` can continue from where the last one stopped. That is the entire mechanism behind both conversational memory and human-in-the-loop.
+In Phase 5 §13 (`src/conversational.py`) you owned the history yourself and passed it into every call. Now the graph owns it and the caller carries only a thread ID:
 
 ```python
-from langgraph.checkpoint.memory import MemorySaver
+# Phase 5: the caller stores and forwards history
+history = []
+a = conversational_rag.invoke({"question": q, "history": history})
+history += [HumanMessage(q), AIMessage(a)]
 
-agent_graph = g.compile(checkpointer=MemorySaver())      # in-memory: dev/testing only
+# Phase 6: the graph stores it; the caller carries a cursor
 cfg = {"configurable": {"thread_id": "user-42"}}
+out = graph.invoke({"messages": [HumanMessage(q)], "query": ""}, cfg)
+```
 
-agent_graph.invoke({"messages": [("user", "My name is Sara.")]}, cfg)
-out = agent_graph.invoke({"messages": [("user", "What's my name?")]}, cfg)
-print(out["messages"][-1].text)        # "Sara"
+For this to work, `messages` must be declared with the `add_messages` reducer — otherwise a new turn would *overwrite* the conversation instead of appending to it (the same reducer idea from §3 and §6.2).
+
+### 7.1 A runnable conversational graph from your Phase 5 files
+
+This file reuses `SYSTEM`, `format_docs`, `get_llm()` and `get_vectorstore()` from Phase 5 untouched, so the grounding rule, model, embeddings, and vector space are exactly the ones you already measured in Phase 5 §16. Only the memory mechanism changes.
+
+`src/agent/conversational_graph.py`
+```python
+from typing import Annotated, TypedDict
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+
+from src import config
+from src.chain import SYSTEM, format_docs, get_llm
+from src.store import get_vectorstore
+
+llm = get_llm()                       # Phase 5: one place for Gemini settings
+retriever = get_vectorstore().as_retriever(search_kwargs={"k": config.TOP_K})
+
+condense_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "Rewrite the latest question as a standalone question using the chat history. "
+     "Do NOT answer it. Return only the rewritten question."),
+    MessagesPlaceholder("history"),
+    ("human", "{question}"),
+])
+answer_prompt = ChatPromptTemplate.from_messages([
+    ("system", SYSTEM),
+    MessagesPlaceholder("history"),
+    ("human", "<context>\n{context}\n</context>\n\nQuestion: {question}"),
+])
+
+
+class ChatState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]   # APPEND, not replace
+    query: str                                             # query used for retrieval
+
+
+def rewrite(state: ChatState) -> dict:
+    question = state["messages"][-1].content
+    history = state["messages"][:-1]
+    if not history:                   # first turn: nothing to resolve
+        return {"query": question}
+    query = (condense_prompt | llm | StrOutputParser()).invoke(
+        {"history": history, "question": question}
+    )
+    return {"query": query.strip()}
+
+
+def answer(state: ChatState) -> dict:
+    question = state["messages"][-1].content
+    history = state["messages"][:-1]
+    docs = retriever.invoke(state["query"])
+    text = (answer_prompt | llm | StrOutputParser()).invoke(
+        {"history": history, "context": format_docs(docs), "question": question}
+    )
+    return {"messages": [AIMessage(text)]}   # reducer appends to the saved history
+
+
+def build_conversational_graph(checkpointer):
+    b = StateGraph(ChatState)
+    b.add_node("rewrite", rewrite)
+    b.add_node("answer", answer)
+    b.add_edge(START, "rewrite")
+    b.add_edge("rewrite", "answer")
+    b.add_edge("answer", END)
+    return b.compile(checkpointer=checkpointer)
+
+
+if __name__ == "__main__":
+    graph = build_conversational_graph(InMemorySaver())
+    cfg = {"configurable": {"thread_id": "demo-sara"}}
+    for q in ["What plans do you offer?", "Which of them include SSO?"]:
+        out = graph.invoke({"messages": [HumanMessage(q)], "query": ""}, cfg)
+        print("Q:", q)
+        print("A:", out["messages"][-1].text)
+    snap = graph.get_state(cfg)
+    print("messages in thread:", len(snap.values["messages"]))   # 4
+    print("checkpoints:", len(list(graph.get_state_history(cfg))))
+```
+
+Run it with `python -m src.agent.conversational_graph`. The second question never says "plans", yet retrieval finds the pricing section because `rewrite` turns it into a standalone query — the Phase 5 §13 trick, now with the history stored in the checkpoint instead of a list in the caller. Note that `answer` receives both the rewritten `query` (for retrieval) and the original `question` (for the prompt), which is why the model answers the question the user actually asked.
+
+### 7.2 Choosing a checkpointer and scoping `thread_id`
+
+```bash
+pip install langgraph-checkpoint-sqlite    # local durability
+pip install langgraph-checkpoint-postgres  # production / multiple workers
 ```
 
 | Checkpointer | Use |
 |---|---|
-| `MemorySaver` | Local dev, tests (lost on restart) |
-| SQLite / Postgres savers (separate packages, check docs) | Real persistence across restarts and multiple server instances |
+| `InMemorySaver` (also exported as `MemorySaver`) | Dev and tests; lost on restart |
+| `SqliteSaver` / `AsyncSqliteSaver` | One machine, durable across restarts; good for demos |
+| `PostgresSaver` / `AsyncPostgresSaver` | Production: shared by all workers, survives deploys |
 
-The table is also a warning about scope. `MemorySaver` is perfect for learning because it needs no setup, but it lives in the process: restart the server and every conversation is gone. A production service needs a saver backed by a database, both so memory survives deploys and so requests routed to different workers see the same history.
+```python
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
 
-**Production concerns:**
+checkpointer = SqliteSaver(sqlite3.connect("checkpoints.db", check_same_thread=False))
+graph = build_conversational_graph(checkpointer)
+```
 
-- One `thread_id` per conversation/session; never share threads between users.
-- Cap history length (trim or summarise) or costs and latency creep upward.
-- Decide a retention policy for stored conversations. They may contain personal data.
+```python
+# Production (call setup() once to create the tables):
+from langgraph.checkpoint.postgres import PostgresSaver
 
-These three concerns are the price of remembering. Memory turns an anonymous request into an identifiable session, which brings data-protection obligations that a stateless Q&A endpoint never had. Decide the retention period, the storage location, and who can inspect those records before you switch the checkpointer on — not after you have accumulated a year of conversations.
+checkpointer = PostgresSaver.from_conn_string("postgresql://...")
+checkpointer.setup()
+graph = build_conversational_graph(checkpointer)
+```
+
+If your endpoints use `.ainvoke()` (§13.4), use `AsyncSqliteSaver` or `AsyncPostgresSaver` so checkpoint writes do not block the event loop. In-memory state is fine for the exercise above and worthless in production: restart the process and every conversation disappears.
+
+**The `thread_id` is an authorization boundary, not just a label.**
+
+- Derive it from verified identity: `thread_id = f"{user_id}:{session_id}"`. Never take a raw ID from the request body and trust it — that is how one user reads another user's conversation.
+- Use a new thread for a new conversation; reusing one starts where the last left off. `graph.invoke(new_input, cfg)` does **not** clear the thread — it appends a new run to it.
+- Keep IDs under 255 characters (a Postgres column limit). A UUID or a hash of `user_id:session_id` works.
+- Cap history. Pass `history[-8:]` to the condense prompt, or summarise older turns. Every checkpoint stores the accumulated state, so long threads cost storage *and* prompt tokens.
+- Decide retention before launch: stored conversations contain personal data. Delete expired threads through the checkpointer's `delete_thread` / `adelete_thread` API, and consider `EncryptedSerializer` with `LANGGRAPH_AES_KEY` for sensitive deployments.
+
+### 7.3 Inspect, replay, and repair a thread
+
+Because every step is checkpointed, you can answer "what did the graph actually see?" after the fact:
+
+```python
+cfg = {"configurable": {"thread_id": "demo-sara"}}
+
+snap = graph.get_state(cfg)
+print(snap.next, len(snap.values["messages"]))
+
+history = list(graph.get_state_history(cfg))          # newest checkpoint first
+before_answer = next(s for s in history if s.next == ("answer",))
+print(before_answer.values["query"])                  # the query retrieval used
+
+# Replay from that checkpoint. Nodes after it re-run — including LLM calls (cost!).
+replayed = graph.invoke(None, before_answer.config)
+
+# Repair the query at the checkpoint just before `answer`, then fork from there.
+# as_node="rewrite" marks the edited value as rewrite's output, so the next node is answer.
+fork_cfg = graph.update_state(
+    before_answer.config, {"query": "refund window 30 days"}, as_node="rewrite"
+)
+fixed = graph.invoke(None, fork_cfg)
+```
+
+`update_state()` creates a **new** checkpoint; it does not rewrite history (you can find the fork later by `metadata["source"] == "update"`). Reducers still apply, and `as_node` decides which node's successors run next. Note that we pass the config returned by `update_state()` to `invoke()` — updating `cfg` itself would not move the thread to the fork. Replaying an old checkpoint is the LangGraph version of "run it again with that prompt" — powerful for debugging, but every downstream Gemini call is billed again.
+
+### 7.4 Checkpointer vs. store: short-term vs. long-term memory
+
+A checkpoint remembers one thread. If a fact should survive a *new* conversation ("Sara prefers email"), that is a **store**, not a bigger checkpointer:
+
+```python
+from langgraph.store.memory import InMemoryStore
+
+store = InMemoryStore()
+store.put(("user-42", "memories"), "pref-1", {"text": "Prefers email over phone"})
+memories = store.search(("user-42", "memories"), limit=3)
+# graph = builder.compile(checkpointer=checkpointer, store=store)
+```
+
+Namespaces are tuples, so `(user_id, "memories")` scopes facts per user across all their threads. Production uses `PostgresStore`-style implementations; store values are plain JSON-serialisable dicts, and the same PII/retention rules apply. With an embedding index configured, `store.search(..., query=...)` becomes semantic recall — useful, but add it only after your golden set says memory is the thing you need.
+
 
 ---
 
 ## 8. Human-in-the-Loop
 
-Some actions are expensive or irreversible enough that "the model decided" is not an acceptable answer. Refunds, emails, deletions, and purchases all belong in this category. The design pattern is simple to state and powerful in practice: **persist the state, stop before the dangerous node, show the pending action to a person, and resume only after approval.**
+Some actions are expensive or irreversible enough that "the model decided" is not an acceptable answer. Refunds, emails, deletions, and purchases all belong in this category. The pattern is: **persist the state, pause at the dangerous point, show the pending action to a person, and resume only after a decision.**
 
-Some actions should never be fully automatic: sending emails, issuing refunds, deleting data. LangGraph can **pause before a node** and resume after approval.
+The earlier version of this section compiled `g` from §6.2 with `interrupt_before=["tools"]`. That was hard to run for two concrete reasons: `g` lived in a different snippet, and its tools were `search_docs` and `calculate` — neither has a side effect, so there was nothing worth approving. Current LangGraph docs also reserve `interrupt_before` for *debugging breakpoints* and recommend calling `interrupt()` inside the node that needs the decision. The runnable example below does that.
 
+### 8.1 A complete approval flow built on Phase 5 code
+
+`src/agent/approval_graph.py`
 ```python
-graph = g.compile(
-    checkpointer=MemorySaver(),
-    interrupt_before=["tools"],       # pause before any tool executes
+from typing import Annotated, Literal, TypedDict
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+from langgraph.types import Command, interrupt
+
+from src.chain import get_llm              # Phase 5: Gemini settings in one place
+
+
+@tool
+def issue_refund(order_id: str, amount: float) -> str:
+    """Issue a refund for an order. Use when the user explicitly asks for a refund."""
+    decision = interrupt({                  # state is persisted here; payload returns to caller
+        "action": "issue_refund",
+        "order_id": order_id,
+        "amount": amount,
+        "message": "Approve this refund? You may change the amount.",
+    })
+    if decision.get("action") != "approve":
+        return "Refund cancelled by reviewer."
+    final_amount = float(decision.get("amount", amount))   # reviewer may edit
+    # DEMO ONLY — replace with an idempotent call to your payments API.
+    return f"Refund of ${final_amount:.2f} recorded for order {order_id}."
+
+
+class AgentState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+
+
+tools = [issue_refund]
+llm_with_tools = get_llm().bind_tools(tools)
+SYSTEM_MSG = SystemMessage(
+    "You are a support assistant. When the user asks for a refund, call issue_refund "
+    "with the order id and amount. Never claim a refund was issued before the tool returns."
 )
-cfg = {"configurable": {"thread_id": "t1"}}
 
-graph.invoke({"messages": [("user", "Refund order 1234")]}, cfg)
-state = graph.get_state(cfg)
-print(state.next)                      # ('tools',)  <- waiting
-print(state.values["messages"][-1].tool_calls)   # inspect what it wants to do
 
-# approve: resume with no new input
-graph.invoke(None, cfg)
+def agent(state: AgentState) -> dict:
+    return {"messages": [llm_with_tools.invoke([SYSTEM_MSG] + state["messages"])]}
+
+
+def should_continue(state: AgentState) -> Literal["tools", "__end__"]:
+    return "tools" if getattr(state["messages"][-1], "tool_calls", None) else END
+
+
+def run_tools(state: AgentState) -> dict:
+    results = []
+    for call in state["messages"][-1].tool_calls:
+        outcome = issue_refund.invoke(call["args"])       # pauses inside the tool
+        results.append(ToolMessage(content=outcome, tool_call_id=call["id"]))
+    return {"messages": results}
+
+
+def build_graph(checkpointer):
+    b = StateGraph(AgentState)
+    b.add_node("agent", agent)
+    b.add_node("tools", run_tools)
+    b.add_edge(START, "agent")
+    b.add_conditional_edges("agent", should_continue, {"tools": "tools", END: END})
+    b.add_edge("tools", "agent")
+    return b.compile(checkpointer=checkpointer)
+
+
+if __name__ == "__main__":
+    graph = build_graph(InMemorySaver())                   # use a durable saver in production
+    cfg = {"configurable": {"thread_id": "refund-demo-1"}}
+    graph.invoke({"messages": [HumanMessage("Refund order 1234, $49.99 please.")]}, cfg)
+
+    snap = graph.get_state(cfg)
+    print("paused at:", snap.next)                         # ('tools',)
+    print("pending:", snap.tasks[0].interrupts[0].value)   # the payload to review
+
+    # Approve, optionally editing the amount; or resume with {"action": "reject"}.
+    graph.invoke(Command(resume={"action": "approve", "amount": 25.0}), cfg)
+    print(graph.get_state(cfg).values["messages"][-1].text)
 ```
 
-That inspection line is the whole point of the pause. `state.next` tells you the graph is waiting; `tool_calls` tells you *what* it wants to do. A reviewer should look at the actual arguments — the order ID, the amount, the recipient — rather than approving a generic "tool execution" prompt. Approving without reading is just automation with an extra click.
+Run it with `python -m src.agent.approval_graph`. The model proposes a tool call, `interrupt()` pauses *inside* the tool before any side effect, and the pending payload shows the exact order ID and amount. If you keep the return value of the first `invoke()`, the same payload is also available as `result["__interrupt__"][0].value`; reading it from `get_state()` as above works too. `Command(resume=...)` delivers the reviewer's decision back to the `interrupt()` call; only then does the tool return a result and the loop continue. Returning `{"action": "reject"}` instead produces "Refund cancelled by reviewer." and no write.
 
-Newer LangGraph versions also provide an `interrupt()` function for finer-grained pauses inside nodes. Check the current docs. The concept is the same: **persist state, wait for a human, resume**.
+**Run the mechanics without spending tokens.** The pause/resume protocol does not need Gemini at all, which makes it easy to test. Seed the tool call yourself and compile a graph that goes straight to the tools node:
 
-In a web service, the pause usually spans two HTTP requests: the first starts the run and returns a pending-approval token, and a later "approve" call resumes with `graph.invoke(None, cfg)`. The `thread_id` is what ties them together. This is also why the checkpointer is a prerequisite rather than an optional extra — without persisted state there is nothing to resume.
+```python
+probe = StateGraph(AgentState)
+probe.add_node("tools", run_tools)
+probe.add_edge(START, "tools")
+probe.add_edge("tools", END)
+probe_graph = probe.compile(checkpointer=InMemorySaver())
+
+call = AIMessage(content="", tool_calls=[{
+    "name": "issue_refund", "args": {"order_id": "1234", "amount": 49.99}, "id": "c1",
+}])
+cfg2 = {"configurable": {"thread_id": "no-llm-demo"}}
+probe_graph.invoke({"messages": [HumanMessage("refund 1234"), call]}, cfg2)
+print(probe_graph.get_state(cfg2).tasks[0].interrupts[0].value)
+probe_graph.invoke(Command(resume={"action": "reject"}), cfg2)
+print(probe_graph.get_state(cfg2).values["messages"][-1].content)  # cancelled
+```
+
+This is the test to write in CI: it asserts on the approval payload and the reject path with no API key and no network call.
+
+### 8.2 When the approval is not a tool call
+
+For actions that are not model-initiated tool calls — publishing an answer, deleting a record, sending a queued email — put the interrupt in a node and route on the decision:
+
+```python
+from typing import Literal, TypedDict
+from langgraph.types import Command, interrupt
+
+class ReviewState(TypedDict):
+    pending_action: dict
+    answer: str
+
+def approval_node(state: ReviewState) -> Command[Literal["proceed", "cancel"]]:
+    decision = interrupt({"action": state["pending_action"], "message": "Approve?"})
+    return Command(goto="proceed" if decision.get("approve") else "cancel")
+
+def proceed(state: ReviewState) -> dict:      # the side-effecting node
+    return {"answer": "Action performed."}
+
+def cancel(state: ReviewState) -> dict:
+    return {"answer": "Cancelled by reviewer."}
+```
+
+Wire `approval_node` into a graph with edges to `proceed` and `cancel`. `Command(goto=...)` chooses the next node *after* resume, so rejection never reaches the side-effecting node. Either way, the three ingredients are unchanged: a checkpointer, a `thread_id`, and `Command(resume=...)`.
+
+### 8.3 From CLI to HTTP: a pause that spans two requests
+
+In a service, "the human" is usually a second HTTP request. The `thread_id` ties the two together; that is why the checkpointer is a prerequisite rather than an optional extra.
+
+```python
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+from langchain_core.messages import HumanMessage
+from langgraph.types import Command
+
+from app.deps import require_api_key          # §13.3
+from app.schemas import QueryRequest
+
+router = APIRouter(tags=["approval"], dependencies=[Depends(require_api_key)])
+
+
+# app/schemas.py
+class PendingAction(BaseModel):
+    thread_id: str
+    details: dict
+
+class Decision(BaseModel):
+    approve: bool
+    amount: float | None = None
+    note: str | None = None
+
+# app/routers/approval.py
+@router.post("/actions", response_model=PendingAction)
+async def start_action(body: QueryRequest, request: Request, api_key=Depends(require_api_key)):
+    thread = f"{api_key}:{body.session_id}"     # identity from verified auth (§15)
+    cfg = {"configurable": {"thread_id": thread}}
+    await request.app.state.approval_graph.ainvoke(
+        {"messages": [HumanMessage(body.question)]}, cfg
+    )
+    snap = await request.app.state.approval_graph.aget_state(cfg)
+    return PendingAction(thread_id=thread, details=snap.tasks[0].interrupts[0].value)
+
+
+@router.post("/actions/resume")
+async def resume_action(thread: str, decision: Decision, request: Request,
+                        api_key=Depends(require_api_key)):
+    if not thread.startswith(f"{api_key}:"):
+        raise HTTPException(403, "Not your approval thread")
+    cfg = {"configurable": {"thread_id": thread}}
+    await request.app.state.approval_graph.ainvoke(
+        Command(resume=decision.model_dump()), cfg
+    )
+    return {"status": "done"}
+```
+
+The ownership check is not optional: a thread ID is a capability, and accepting one from a client without checking it lets any caller approve someone else's refund. For end-user apps replace the API key with an OAuth2/JWT identity (§15) and use that verified ID in the thread key. Record who approved what (actor, timestamp, decision) in your own audit log or attach it as LangSmith metadata/feedback as in Phase 5 §15.2 — the trace already contains the proposed arguments.
+
+### 8.4 Rules that keep interrupts safe
+
+- **The node restarts from the beginning on resume.** Anything before `interrupt()` runs twice. Put side effects *after* it, or make them idempotent.
+- **Never wrap `interrupt()` in a bare `try/except`.** It pauses by raising an internal exception; a broad handler swallows the pause.
+- **Keep payloads JSON-serialisable** — order IDs, amounts, booleans. No functions, model objects, or DB sessions.
+- **Call `interrupt()` once per node invocation.** For re-prompting on invalid input, store the question in state and loop with a conditional edge; a `while True` around `interrupt()` replays every previous iteration on each resume.
+- **Re-read external state after a long pause.** A refund amount approved an hour ago may be stale; validate it against your payments system before the write.
+- **`interrupt_before`/`interrupt_after` are breakpoints for debugging**, not an approval mechanism. If you see them in a tutorial, translate them to `interrupt()` for production.
+
+These rules are the graph-level version of §9's safety list: the pause gives a human a chance to say no, and the programming rules make sure "no" actually prevents the side effect.
 
 ---
 
@@ -770,7 +1130,8 @@ async def request_logging(request: Request, call_next):
 
 app.include_router(health.router)
 app.include_router(rag.router, prefix="/v1")
-```The `/v1` prefix is a small piece of future-proofing. When the response format or the chain changes incompatibly, you can add `/v2` without breaking existing clients. Versioning an API from the start costs one line; retrofitting it after users have hard-coded your URLs costs a migration.
+```
+The `/v1` prefix is a small piece of future-proofing. When the response format or the chain changes incompatibly, you can add `/v2` without breaking existing clients. Versioning an API from the start costs one line; retrofitting it after users have hard-coded your URLs costs a migration.
 
 ### 13.3 Dependencies (auth)
 
@@ -1301,7 +1662,14 @@ Answering with specifics is the whole test. A memorised definition of RAG proves
 - [ ] I can decide chain vs workflow graph vs agent and justify it.
 - [ ] I built a LangGraph workflow with state, conditional edges, and a bounded loop.
 - [ ] I can define tools, bound their execution, and treat tool inputs as untrusted.
-- [ ] I can add memory (thread IDs/checkpointers) and a human approval step.
+- [ ] I can explain what a checkpoint is, why checkpoints are grouped into threads, and how `thread_id` changes the lifetime of state.
+- [ ] I can turn my Phase 5 RAG chain into a conversational graph whose history is stored by a checkpointer (`add_messages` + `InMemorySaver`/`SqliteSaver`).
+- [ ] I derive `thread_id` from verified identity/session and never share a thread between users.
+- [ ] I can inspect, replay, and repair a thread with `get_state()`, `get_state_history()` and `update_state()`.
+- [ ] I can tell checkpointer short-term thread memory apart from store long-term cross-thread memory.
+- [ ] I can pause with `interrupt()`, inspect the pending payload, and resume with `Command(resume=...)`.
+- [ ] I put side effects after `interrupt()` (or made them idempotent), because the node restarts from its beginning on resume.
+- [ ] I wrote a no-LLM test of the pause/resume protocol and tied the HTTP approval flow to a verified user.
 - [ ] My FastAPI service has validation, auth, error handling, request logging, and streaming.
 - [ ] I load heavy resources once at startup and avoid blocking the event loop.
 - [ ] I wrote API tests that don't call the real LLM.
